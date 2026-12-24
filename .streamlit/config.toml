@@ -1,0 +1,16 @@
+# Tema visual del chatbot (colores del logo oficial de Mar del Plata Entre Todos)
+[theme]
+base = "light"
+primaryColor = "#0079A9"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#EAF5FA"
+textColor = "#1F2A30"
+linkColor = "#0079A9"
+font = "sans serif"
+
+[client]
+# Oculta el menú de desarrollador a los visitantes
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false

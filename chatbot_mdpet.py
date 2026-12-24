@@ -1,7 +1,10 @@
 import os
 import re
 import json
+import time
+import base64
 import sqlite3
+import threading
 from pathlib import Path
 
 import streamlit as st
@@ -9,6 +12,8 @@ from dotenv import load_dotenv
 import anthropic
 import chromadb
 from sentence_transformers import SentenceTransformer
+
+import metricas
 
 # ─────────────────────────────────────────────
 # Configuración
@@ -168,10 +173,7 @@ def normalizar(texto: str) -> str:
 
 
 def tokens_utiles(texto: str) -> set:
-    # Los años (2014, 2023...) no son parte del nombre del indicador: si contaran,
-    # bajarían el puntaje de preguntas como "¿déficit cualitativo en 2022?".
-    return {w for w in normalizar(texto).split()
-            if w not in STOPWORDS and len(w) > 2 and not re.fullmatch(r"(19|20)\d{2}", w)}
+    return {w for w in normalizar(texto).split() if w not in STOPWORDS and len(w) > 2}
 
 
 def extraer_anios(pregunta: str) -> list:
@@ -220,7 +222,6 @@ class MatcherDirecto:
                 f"SELECT id_indicador, nombre, tema, {campo_formato} FROM indicadores"
             ).fetchall()
         ]
-        self.por_id = {i["id"]: i for i in self.indicadores}
 
     # ── scoring ──────────────────────────────────────────────
     def _score(self, tks_preg, norm_preg, ind):
@@ -257,6 +258,7 @@ class MatcherDirecto:
     # ── resolución ───────────────────────────────────────────
     def resolver(self, pregunta: str):
         """Retorna dict con la respuesta lista, o None si no está seguro."""
+        anios     = extraer_anios(pregunta)
         puntuados = self.buscar(pregunta)
         if not puntuados:
             return None
@@ -269,12 +271,6 @@ class MatcherDirecto:
         if (mejor_score - segundo_score) < self.MARGEN_CLARO:
             return None                      # ambiguo entre varios indicadores
 
-        return self.resolver_indicador(pregunta, mejor, mejor_score)
-
-    def resolver_indicador(self, pregunta: str, mejor: dict, mejor_score: float = 1.0):
-        """Arma la respuesta directa para un indicador YA identificado, sea por
-        este matcher o por el identificador con catálogo (identificador.py)."""
-        anios = extraer_anios(pregunta)
         serie = self.conn.execute(
             """SELECT anio, valor_numerico, valor_texto FROM mediciones
                WHERE id_indicador=?
@@ -371,7 +367,29 @@ def llamar_claude(system: str, user: str, modelo: str, max_tokens: int = 800,
         model=modelo, max_tokens=max_tokens, system=system,
         messages=mensajes,
     )
+    _sumar_uso(resp)
     return resp.content[0].text.strip()
+
+
+# Conteo de tokens por consulta (para las métricas de costo).
+# Es por hilo: cada sesión de Streamlit corre en su propio hilo.
+_uso = threading.local()
+
+
+def reiniciar_uso():
+    _uso.entrada, _uso.salida = 0, 0
+
+
+def leer_uso():
+    return getattr(_uso, "entrada", 0), getattr(_uso, "salida", 0)
+
+
+def _sumar_uso(resp):
+    u = getattr(resp, "usage", None)
+    if u is None:
+        return
+    _uso.entrada = getattr(_uso, "entrada", 0) + (u.input_tokens or 0)
+    _uso.salida  = getattr(_uso, "salida", 0) + (u.output_tokens or 0)
 
 
 # Cuántos turnos (pregunta+respuesta) de contexto se le pasan a Claude.
@@ -397,45 +415,42 @@ def construir_historial(mensajes: list) -> list:
     return hist[-(MAX_TURNOS_MEMORIA * 2):]
 
 
-# ─────────────────────────────────────────────
-# Identificación de indicadores con el CATÁLOGO COMPLETO (identificador.py)
-# ─────────────────────────────────────────────
-# Una sola llamada al modelo clasificador (Haiku) recibe la lista de los ~270
-# indicadores de la base y devuelve: tipo de pregunta + id(s) del indicador +
-# la pregunta reescrita con el nombre oficial. Así se reconocen nombres
-# incompletos, sinónimos, errores de tipeo y preguntas de seguimiento sin que
-# haya que escribir el nombre literal. El catálogo va con caché de prompt.
-# Reemplaza a las reglas por palabras clave, que además rechazaban como
-# "fuera de alcance" preguntas válidas (ej. playas u ocupación hotelera).
-from identificador import Identificador
+PALABRAS_SQL = ["cuánto", "cuanto", "cuál fue", "cual fue", "valor", "porcentaje",
+                "tasa", "cantidad", "evolución", "evolucion", "comparar", "entre 20",
+                "en 20", "promedio", "más reciente", "mas reciente", "último", "ultimo"]
+PALABRAS_CHROMA = ["metodología", "metodologia", "cómo se mide", "como se mide",
+                   "qué significa", "que significa", "explicá", "explica", "por qué",
+                   "por que", "definición", "definicion", "informe", "documento"]
+PALABRAS_FUERA = ["pizzería", "pizzeria", "playa", "restaurante", "hotel", "clima",
+                  "receta", "chiste", "fútbol", "futbol"]
 
 
-@st.cache_resource
-def cargar_identificador():
-    # Si algo falla al armar el catálogo, la app sigue andando sin identificador
-    # (como antes) en vez de caerse; el motivo queda en los logs.
+def clasificar_por_reglas(pregunta: str):
+    p = pregunta.lower()
+    if any(w in p for w in PALABRAS_FUERA):
+        return {"tipo": "fuera_alcance", "razon": "regla"}
+    sql = any(w in p for w in PALABRAS_SQL)
+    chr = any(w in p for w in PALABRAS_CHROMA)
+    if sql and chr: return {"tipo": "ambos", "razon": "regla"}
+    if sql:  return {"tipo": "sql", "razon": "regla"}
+    if chr:  return {"tipo": "chroma", "razon": "regla"}
+    return None
+
+
+def clasificar_pregunta(pregunta: str) -> dict:
+    regla = clasificar_por_reglas(pregunta)
+    if regla is not None:
+        return regla
+    system = ('Clasificá la pregunta y respondé SOLO con JSON: '
+              '{"tipo": "sql"|"chroma"|"ambos"|"fuera_alcance", "razon": "breve"}. '
+              'sql=dato numérico; chroma=contexto PDF; ambos=dato+contexto; '
+              'fuera_alcance=no es sobre indicadores urbanos de Mar del Plata.')
+    texto = llamar_claude(system, pregunta, MODELO_CLASIFICADOR, 150)
     try:
-        return Identificador(
-            conn_db, claude, MODELO_CLASIFICADOR,
-            # mismos formatos que la capa directa (porcentajes, coma decimal)
-            formatear=lambda id_ind, vn, vt: matcher._fmt_valor(
-                vn, vt, matcher.por_id.get(id_ind, {"formato": "numero"})),
-        )
-    except Exception as e:
-        print(f"[identificador] desactivado: {e!r}")
-        return None
-
-identificador = cargar_identificador()
-
-
-def clasificar_pregunta(pregunta: str, historial: list | None = None) -> dict:
-    """Devuelve {"tipo", "ids", "ambigua", "pregunta_completa", "razon",
-    "indicadores", "error"}. Ver identificador.py."""
-    if identificador is None:
-        return {"tipo": "ambos", "ids": [], "ambigua": False, "pregunta_completa": pregunta,
-                "razon": "identificador no disponible", "indicadores": [],
-                "error": "identificador no disponible"}
-    return identificador.identificar(pregunta, historial)
+        match = re.search(r"\{.*?\}", texto, re.DOTALL)
+        return json.loads(match.group()) if match else {"tipo": "ambos", "razon": "fallback"}
+    except Exception:
+        return {"tipo": "ambos", "razon": "error"}
 
 
 PALABRAS_PELIGROSAS = ["DROP", "DELETE", "INSERT", "UPDATE", "ALTER", "CREATE", "ATTACH", "PRAGMA"]
@@ -497,6 +512,29 @@ def buscar_chroma(pregunta: str) -> dict:
 
 URL_REPOSITORIO = "https://mardelplataentretodos.org/repositorio/"
 
+# ─────────────────────────────────────────────
+# Textos de presentación y alcance (un solo lugar para editarlos)
+# ─────────────────────────────────────────────
+SALUDO = (
+    "¡Hola! Soy el chatbot de **Mar del Plata Entre Todos**.\n\n"
+    "Respondo **únicamente** con los datos que releva la red y con sus informes "
+    "propios: indicadores urbanos, ambientales y fiscales de Mar del Plata. "
+    "No doy opiniones ni información de otras fuentes.\n\n"
+    "Escribí tu pregunta o elegí una de las sugeridas más abajo."
+)
+
+MENSAJE_FUERA_ALCANCE = (
+    "Esa consulta está fuera de mi alcance. Solo puedo responder con los datos que "
+    "releva la red Mar del Plata Entre Todos y con sus informes propios "
+    "(indicadores urbanos, ambientales y fiscales de Mar del Plata).\n\n"
+    f"Podés ver todos los informes en el repositorio: {URL_REPOSITORIO}"
+)
+
+AVISO_PIE = (
+    "Respuestas basadas solo en datos e informes de Mar del Plata Entre Todos. "
+    "Las consultas se registran de forma anónima para mejorar el servicio."
+)
+
 SYSTEM_RESPUESTA = (
     "Sos el asistente de Mar del Plata Entre Todos (mardelplataentretodos.org), "
     "plataforma de monitoreo ciudadano de indicadores urbanos, ambientales y fiscales.\n"
@@ -511,7 +549,10 @@ SYSTEM_RESPUESTA = (
     "6. Priorizá los datos de la base (Excel) sobre los PDF: si la base tiene un valor "
     "más reciente que el PDF, usá el de la base y aclaralo.\n"
     "7. No extrapoles tendencias ni completes años faltantes.\n"
-    "8. Español rioplatense, claro y conciso."
+    "8. Español rioplatense, claro y conciso.\n"
+    "9. Solo respondés con datos que releva la red Mar del Plata Entre Todos y con "
+    "sus informes propios. No uses conocimiento general ni otras fuentes, no des "
+    "opiniones. Si te preguntan qué sos o de dónde salen los datos, explicalo así."
 )
 
 # System prompt para redactar en tono conversacional los datos que vienen de la
@@ -536,7 +577,9 @@ SYSTEM_CONVERSA = (
     "de seguimiento ('¿y en 2020?', '¿y comparado?'), respondé a eso.\n"
     "5. Sé breve: 2 a 4 oraciones. Nada de listas largas salvo que el dato lo sea.\n"
     "6. Mantené el enlace a la planilla oficial si viene incluido.\n"
-    "7. Tono amable y claro, sin tecnicismos innecesarios."
+    "7. Tono amable y claro, sin tecnicismos innecesarios.\n"
+    "8. Solo usás datos que releva la red Mar del Plata Entre Todos y sus informes "
+    "propios; no agregues información de otras fuentes ni opiniones."
 )
 
 
@@ -640,100 +683,69 @@ def listado_coleccion9_markdown() -> str:
     return "\n".join(lineas)
 
 
-def responder_directo(directo: dict, pregunta: str, historial: list | None = None,
-                      tipo: str | None = None, sql: dict | None = None) -> dict:
-    """El DATO sale de la base (exacto, sin alucinación); Claude solo lo redacta
-    en tono conversacional y sigue el hilo. 'tipo' y 'sql' sirven para mostrar en
-    los detalles técnicos que el indicador lo identificó la IA con el catálogo."""
-    enlace = enlace_excel(directo.get("tema", ""))
-
-    # a. Evolución / tendencia: Claude interpreta la serie completa.
-    if directo.get("interpretar"):
-        try:
-            system = (
-                "Sos el asistente conversacional de Mar del Plata Entre Todos. "
-                "Te paso la serie histórica REAL de un indicador. Redactá una "
-                "lectura clara y natural de su evolución, en español rioplatense: "
-                "tendencia general, cuánto cambió, y los años de subas o bajas "
-                "marcadas si las hay. USÁ SOLO los valores provistos; no inventes "
-                "ni estimes años faltantes. Tené en cuenta el hilo de la charla "
-                "si la persona viene preguntando algo relacionado. "
-                "Sé conciso (4-6 líneas). No repitas toda la lista año por año.")
-            user = (f"Indicador: {directo['nombre_ind']}\n\n"
-                    f"Serie:\n{directo['serie']}\n\n"
-                    f"{directo.get('resumen','')}\n\nPregunta: {pregunta}")
-            narracion = llamar_claude(system, user, MODELO_RESPUESTA, 500,
-                                      historial=historial)
-            respuesta = (f"{directo['respuesta']}\n\n---\n\n{narracion}{enlace}")
-            return {"respuesta": respuesta, "tipo": tipo or "evolucion",
-                    "sql": sql, "chunks": [], "error": None}
-        except Exception:
-            # Si falla el LLM, al menos devolvemos la serie (gratis, sin romper).
-            return {"respuesta": directo["respuesta"] + enlace, "tipo": tipo or "directo",
-                    "sql": sql, "chunks": [], "error": None}
-
-    # b. Dato puntual / último valor: Claude lo envuelve en una frase natural.
-    #    El número ya está calculado en directo["respuesta"]; Claude NO lo cambia.
-    try:
-        user = (f"DATO VERIFICADO (de la base oficial):\n{directo['respuesta']}"
-                f"{enlace}\n\nPregunta de la persona: {pregunta}\n\n"
-                "Redactá la respuesta conversacional usando ese dato exacto.")
-        texto = llamar_claude(SYSTEM_CONVERSA, user, MODELO_RESPUESTA, 400,
-                              historial=historial)
-        return {"respuesta": texto, "tipo": tipo or "directo",
-                "sql": sql, "chunks": [], "error": None}
-    except Exception:
-        # Fallback: si Claude falla, devolvemos el texto directo (gratis, sin romper).
-        return {"respuesta": directo["respuesta"] + enlace, "tipo": tipo or "directo",
-                "sql": sql, "chunks": [], "error": None}
-
-
 def responder(pregunta: str, historial: list | None = None) -> dict:
-    # 0. Capa directa (gratis): el matcher reconoce el indicador con alta confianza.
+    # 0. Capa directa: el DATO sale de la base (exacto, sin alucinación);
+    #    Claude solo lo redacta en tono conversacional y sigue el hilo.
     directo = matcher.resolver(pregunta)
     if directo is not None:
-        return responder_directo(directo, pregunta, historial)
+        enlace = enlace_excel(directo.get("tema", ""))
 
-    # 1. Identificación con el catálogo completo: tipo + indicador(es) + pregunta
-    #    reescrita con el nombre oficial (resuelve también "¿y en 2019?").
-    clasificacion     = clasificar_pregunta(pregunta, historial)
-    tipo              = clasificacion["tipo"]
-    ids               = clasificacion.get("ids") or []
-    pregunta_busqueda = clasificacion.get("pregunta_completa") or pregunta
+        # 0.a Evolución / tendencia: Claude interpreta la serie completa.
+        if directo.get("interpretar"):
+            try:
+                system = (
+                    "Sos el asistente conversacional de Mar del Plata Entre Todos. "
+                    "Te paso la serie histórica REAL de un indicador. Redactá una "
+                    "lectura clara y natural de su evolución, en español rioplatense: "
+                    "tendencia general, cuánto cambió, y los años de subas o bajas "
+                    "marcadas si las hay. USÁ SOLO los valores provistos; no inventes "
+                    "ni estimes años faltantes. Tené en cuenta el hilo de la charla "
+                    "si la persona viene preguntando algo relacionado. "
+                    "Sé conciso (4-6 líneas). No repitas toda la lista año por año.")
+                user = (f"Indicador: {directo['nombre_ind']}\n\n"
+                        f"Serie:\n{directo['serie']}\n\n"
+                        f"{directo.get('resumen','')}\n\nPregunta: {pregunta}")
+                narracion = llamar_claude(system, user, MODELO_RESPUESTA, 500,
+                                          historial=historial)
+                respuesta = (f"{directo['respuesta']}\n\n---\n\n{narracion}{enlace}")
+                return {"respuesta": respuesta, "tipo": "evolucion",
+                        "sql": None, "chunks": [], "error": None}
+            except Exception:
+                # Si falla el LLM, al menos devolvemos la serie (gratis, sin romper).
+                return {"respuesta": directo["respuesta"] + enlace, "tipo": "directo",
+                        "sql": None, "chunks": [], "error": None}
+
+        # 0.b Dato puntual / último valor: Claude lo envuelve en una frase natural.
+        #     El número ya está calculado en directo["respuesta"]; Claude NO lo cambia.
+        try:
+            user = (f"DATO VERIFICADO (de la base oficial):\n{directo['respuesta']}"
+                    f"{enlace}\n\nPregunta de la persona: {pregunta}\n\n"
+                    "Redactá la respuesta conversacional usando ese dato exacto.")
+            texto = llamar_claude(SYSTEM_CONVERSA, user, MODELO_RESPUESTA, 400,
+                                  historial=historial)
+            return {"respuesta": texto, "tipo": "directo",
+                    "sql": None, "chunks": [], "error": None}
+        except Exception:
+            # Fallback: si Claude falla, devolvemos el texto directo (gratis, sin romper).
+            return {"respuesta": directo["respuesta"] + enlace, "tipo": "directo",
+                    "sql": None, "chunks": [], "error": None}
+
+    clasificacion = clasificar_pregunta(pregunta)
+    tipo = clasificacion["tipo"]
 
     if tipo == "fuera_alcance":
-        return {"respuesta": ("Esta pregunta está fuera del alcance del chatbot. "
-                              "Solo respondo sobre indicadores urbanos, ambientales y "
-                              "fiscales de Mar del Plata."),
+        return {"respuesta": MENSAJE_FUERA_ALCANCE,
                 "tipo": tipo, "sql": None, "chunks": [], "error": None}
 
-    # 1.a Un solo indicador, sin ambigüedad, y piden el dato → misma respuesta
-    #     que la capa directa (año puntual, evolución o último dato).
-    if tipo == "sql" and len(ids) == 1 and not clasificacion.get("ambigua"):
-        ind = matcher.por_id.get(ids[0])
-        if ind:
-            directo = matcher.resolver_indicador(pregunta_busqueda, ind)
-            if directo is not None:
-                detalle_sql = {"sql": (f"-- Indicador identificado por IA: {ind['nombre']} "
-                                       f"({ind['tema']})\n-- Pregunta interpretada: "
-                                       f"{pregunta_busqueda}"),
-                               "filas": [], "error": None}
-                return responder_directo(directo, pregunta, historial,
-                                         tipo="identificado", sql=detalle_sql)
-
-    # 1.b Varios indicadores, ambigüedad, o dato + explicación.
     res_sql = res_chroma = None
     if tipo in ("sql", "ambos"):
-        if ids:
-            res_sql = identificador.datos_por_ids(ids)      # directo por id, sin SQL generado
-        else:
-            res_sql = generar_y_ejecutar_sql(pregunta_busqueda)   # preguntas generales
+        res_sql = generar_y_ejecutar_sql(pregunta)
     if tipo in ("chroma", "ambos"):
-        res_chroma = buscar_chroma(pregunta_busqueda)
+        res_chroma = buscar_chroma(pregunta)
 
-    # Respaldo: solo si la identificación falló (ej. error de la API). Antes se
-    # usaba siempre con puntaje bajo (0.20) y podía elegir el indicador equivocado.
-    if clasificacion.get("error") and (res_sql is None or not res_sql["filas"]):
+    # Respaldo: si el SQL no trajo filas pero la pregunta menciona un indicador
+    # reconocible, recuperamos la serie directo de la base (sin LLM).
+    if res_sql is None or not res_sql["filas"]:
         candidatos = matcher.buscar(pregunta)
         if candidatos and candidatos[0][0] >= 0.20:
             ind = candidatos[0][1]
@@ -761,10 +773,6 @@ def responder(pregunta: str, historial: list | None = None) -> dict:
                 "tipo": "sin_datos", "sql": res_sql, "chunks": [], "error": None}
 
     partes = []
-    if clasificacion.get("ambigua"):
-        partes.append("NOTA: la pregunta puede referirse a cualquiera de los indicadores "
-                      "de abajo. Mostrá brevemente el dato de cada uno y preguntale a la "
-                      "persona a cuál se refiere.")
     if res_sql and not res_sql["error"] and res_sql["filas"]:
         partes.append("=== BASE DE INDICADORES (Excel/SQLite) ===")
         for fila in res_sql["filas"][:15]:
@@ -777,11 +785,9 @@ def responder(pregunta: str, historial: list | None = None) -> dict:
             partes.append(c["texto"])
     contexto = "\n".join(partes) if partes else "No se encontró información relevante."
 
-    interpretada = (f"\n(Interpretada como: {pregunta_busqueda})"
-                    if pregunta_busqueda != pregunta else "")
     respuesta_texto = llamar_claude(
         SYSTEM_RESPUESTA,
-        f"CONTEXTO:\n{contexto}\n\nPREGUNTA:\n{pregunta}{interpretada}",
+        f"CONTEXTO:\n{contexto}\n\nPREGUNTA:\n{pregunta}",
         MODELO_RESPUESTA, 800,
         historial=historial,
     )
@@ -843,16 +849,56 @@ PREGUNTAS_SUGERIDAS = {
 }
 
 
+# ─────────────────────────────────────────────
+# Identidad visual (colores del logo oficial)
+# ─────────────────────────────────────────────
+RUTA_ASSETS = RUTA_BASE / "assets"
+_LOGO  = RUTA_ASSETS / "logo_mdpet.png"
+_ICONO = RUTA_ASSETS / "icono_mdpet.png"
+AVATAR_BOT = str(_ICONO) if _ICONO.exists() else "🌊"
+
 st.set_page_config(page_title="Chatbot · Mar del Plata Entre Todos",
-                   page_icon="🌊", layout="centered")
+                   page_icon=str(_ICONO) if _ICONO.exists() else "🌊",
+                   layout="centered", initial_sidebar_state="collapsed")
 
 st.markdown("""
-<div style="text-align:center; padding: 1rem 0 0.5rem;">
-    <h2 style="margin:0">🌊 Mar del Plata Entre Todos</h2>
-    <p style="color:gray; margin:4px 0 0">Consultá indicadores urbanos, ambientales y fiscales</p>
-</div>
+<style>
+  :root { --mdpet-azul:#0079A9; --mdpet-azul-osc:#005A80; --mdpet-celeste:#40B8E8;
+          --mdpet-verde:#58B078; --mdpet-verde-cl:#C0D090; --mdpet-fondo:#EAF5FA; }
+  #MainMenu, footer { visibility: hidden; }
+  .block-container { padding-top: 2.6rem; padding-bottom: 6rem; }
+  .mdpet-header { text-align:center; padding: .2rem 0 .6rem; }
+  .mdpet-header img { width: 80%; max-width: 340px; height: auto; }
+  .mdpet-header p { margin: .35rem 0 0; color:#4A5A63; font-size: .92rem; }
+  .mdpet-franja { height: 4px; border-radius: 2px; margin: .2rem 0 1rem;
+      background: linear-gradient(90deg, var(--mdpet-celeste), var(--mdpet-azul),
+                  var(--mdpet-verde), var(--mdpet-verde-cl)); }
+  [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
+      background: var(--mdpet-fondo); border-radius: 12px; }
+  [data-testid="stChatMessage"] a { color: var(--mdpet-azul); }
+  [data-testid="stExpander"] summary p { color: var(--mdpet-azul-osc); font-weight: 600; }
+  .stButton > button { border: 1px solid var(--mdpet-azul); color: var(--mdpet-azul-osc);
+      border-radius: 20px; background: #fff; }
+  .stButton > button:hover { background: var(--mdpet-azul); color: #fff;
+      border-color: var(--mdpet-azul); }
+  .mdpet-aviso { font-size: .78rem; color: #5C6B73; text-align: center; margin: .4rem 0 0; }
+</style>
 """, unsafe_allow_html=True)
-st.divider()
+
+if _LOGO.exists():
+    _logo_b64 = base64.b64encode(_LOGO.read_bytes()).decode()
+    _logo_html = (f'<img src="data:image/png;base64,{_logo_b64}" '
+                  f'alt="Mar del Plata Entre Todos - Monitoreo Ciudadano">')
+else:
+    _logo_html = '<h2 style="margin:0">Mar del Plata Entre Todos</h2>'
+
+st.markdown(f"""
+<div class="mdpet-header">
+  {_logo_html}
+  <p>Chatbot de indicadores urbanos, ambientales y fiscales</p>
+</div>
+<div class="mdpet-franja"></div>
+""", unsafe_allow_html=True)
 
 
 def render_detalle(det):
@@ -860,9 +906,8 @@ def render_detalle(det):
         "sql":    "📊 Datos de la base de indicadores (Excel/SQLite)",
         "chroma": "📄 Búsqueda en informes PDF",
         "ambos":  "📊📄 Base de indicadores + Informes PDF",
-        "directo": "⚡ Dato directo desde la base",
-        "evolucion": "📈 Serie histórica desde la base",
-        "identificado": "🎯 Indicador reconocido por IA · dato desde la base",
+        "directo": "⚡ Dato tomado directamente de la base de indicadores",
+        "evolucion": "📈 Serie histórica de la base de indicadores",
         "sin_datos": "🔗 Sin datos suficientes — derivado al repositorio",
     }.get(det.get("tipo", ""), "")
     if tipo_label:
@@ -881,14 +926,18 @@ def render_detalle(det):
                         f"score: {c['score']} | [{c['tema']}]({c['url']})")
 
 
+# ─────────────────────────────────────────────
+# Estado de la sesión + registro de la visita
+# ─────────────────────────────────────────────
+if "id_sesion" not in st.session_state:
+    st.session_state.id_sesion = metricas.id_nuevo()
+    # La burbuja de la web abre la app con ?origen=web ; si no viene, es acceso directo
+    st.session_state.origen = st.query_params.get("origen", "directo")
+    metricas.registrar("visitas", {"id_sesion": st.session_state.id_sesion,
+                                   "origen": st.session_state.origen})
+
 if "mensajes" not in st.session_state:
-    st.session_state.mensajes = [{
-        "rol": "asistente",
-        "contenido": ("¡Hola! Soy el asistente de **Mar del Plata Entre Todos**. "
-                      "Podés preguntarme sobre indicadores urbanos, ambientales y "
-                      "fiscales de Mar del Plata — o elegir una pregunta sugerida más abajo."),
-        "detalle": None,
-    }]
+    st.session_state.mensajes = [{"rol": "asistente", "contenido": SALUDO, "detalle": None}]
 
 # Guarda la pregunta elegida por un botón, para procesarla como si se hubiera escrito
 if "pregunta_pendiente" not in st.session_state:
@@ -898,25 +947,65 @@ if "tema_abierto" not in st.session_state:
 
 
 def procesar(pregunta):
-    """Agrega la pregunta y su respuesta a la conversación."""
+    """Agrega la pregunta y su respuesta a la conversación, y registra la consulta."""
     # Historial ANTES de agregar la pregunta actual (memoria conversacional).
     historial = construir_historial(st.session_state.mensajes)
     st.session_state.mensajes.append({"rol": "usuario", "contenido": pregunta, "detalle": None})
-    resultado = responder(pregunta, historial=historial)
+
+    reiniciar_uso()
+    inicio = time.time()
+    try:
+        resultado = responder(pregunta, historial=historial)
+    except Exception as e:
+        resultado = {"respuesta": ("Tuve un problema técnico para responder. "
+                                   "Probá de nuevo en unos segundos."),
+                     "tipo": "error", "sql": None, "chunks": [], "error": str(e)}
+    segundos = round(time.time() - inicio, 2)
+    tok_in, tok_out = leer_uso()
+
+    id_consulta = metricas.id_nuevo()
+    n_pregunta = sum(1 for m in st.session_state.mensajes if m["rol"] == "usuario")
+    metricas.registrar("consultas", {
+        "id_consulta": id_consulta, "id_sesion": st.session_state.id_sesion,
+        "origen": st.session_state.origen, "n_pregunta": n_pregunta,
+        "pregunta": pregunta, "tipo": resultado["tipo"],
+        "encontro_dato": resultado["tipo"] not in ("sin_datos", "fuera_alcance", "error"),
+        "segundos": segundos, "tokens_entrada": tok_in, "tokens_salida": tok_out,
+        "respuesta": resultado["respuesta"],
+    })
+
     detalle = {"tipo": resultado["tipo"], "sql": resultado.get("sql"),
                "chunks": resultado.get("chunks", [])}
     st.session_state.mensajes.append({
         "rol": "asistente", "contenido": resultado["respuesta"], "detalle": detalle,
+        "id": id_consulta, "valoracion": None,
     })
+
+
+def mostrar_valoracion(msg):
+    """👍/👎 debajo de cada respuesta. Se registra una sola vez por cambio."""
+    if not hasattr(st, "feedback"):          # Streamlit < 1.39
+        return
+    valor = st.feedback("thumbs", key=f"fb_{msg['id']}")
+    if valor is not None and valor != msg.get("valoracion"):
+        msg["valoracion"] = valor
+        metricas.registrar("valoraciones", {
+            "id_consulta": msg["id"], "id_sesion": st.session_state.id_sesion,
+            "valoracion": "util" if valor == 1 else "no_util",
+        })
 
 
 # ── Mostrar la conversación
 for msg in st.session_state.mensajes:
-    with st.chat_message("user" if msg["rol"] == "usuario" else "assistant"):
+    es_usuario = msg["rol"] == "usuario"
+    with st.chat_message("user" if es_usuario else "assistant",
+                         avatar=None if es_usuario else AVATAR_BOT):
         st.markdown(msg["contenido"])
         if msg.get("detalle"):
             with st.expander("🔍 Ver fuentes y detalles técnicos"):
                 render_detalle(msg["detalle"])
+        if msg.get("id"):
+            mostrar_valoracion(msg)
 
 # ── Panel de preguntas sugeridas (modo guía)
 with st.expander("💡 Preguntas sugeridas por tema", expanded=(len(st.session_state.mensajes) <= 1)):
@@ -942,8 +1031,18 @@ with st.expander("💡 Preguntas sugeridas por tema", expanded=(len(st.session_s
 with st.expander("📂 Explorar indicadores por tema (planillas oficiales)"):
     st.markdown(listado_coleccion9_markdown())
 
+# ── Nueva conversación (en el cuerpo, para que se vea también dentro de la burbuja)
+if len(st.session_state.mensajes) > 1:
+    if st.button("🗑️ Nueva conversación"):
+        st.session_state.mensajes = [{"rol": "asistente", "contenido": SALUDO, "detalle": None}]
+        st.session_state.tema_abierto = None
+        st.session_state.pregunta_pendiente = None
+        st.rerun()
+
+st.markdown(f'<p class="mdpet-aviso">{AVISO_PIE}</p>', unsafe_allow_html=True)
+
 # ── Entrada de texto libre (siempre disponible)
-entrada = st.chat_input("Escribí tu pregunta sobre Mar del Plata...")
+entrada = st.chat_input("Escribí tu pregunta...")
 
 # ── Procesar la pregunta (de un botón o escrita)
 pregunta = st.session_state.pregunta_pendiente or entrada
@@ -965,13 +1064,5 @@ with st.sidebar:
     st.metric("Indicadores en base", n_ind)
     st.metric("Mediciones numéricas", n_med)
     st.metric("Chunks PDF indexados", n_chunks)
-    st.divider()
-    if st.button("🗑️ Nueva conversación", use_container_width=True):
-        st.session_state.mensajes = [{
-            "rol": "asistente", "contenido": "¡Hola! ¿En qué puedo ayudarte hoy?", "detalle": None,
-        }]
-        st.session_state.tema_abierto = None
-        st.session_state.pregunta_pendiente = None
-        st.rerun()
     st.divider()
     st.caption("Mar del Plata Entre Todos · mardelplataentretodos.org")
