@@ -933,8 +933,11 @@ if "id_sesion" not in st.session_state:
     st.session_state.id_sesion = metricas.id_nuevo()
     # La burbuja de la web abre la app con ?origen=web ; si no viene, es acceso directo
     st.session_state.origen = st.query_params.get("origen", "directo")
-    metricas.registrar("visitas", {"id_sesion": st.session_state.id_sesion,
-                                   "origen": st.session_state.origen})
+    # Las visitas automáticas que mantienen despierta la app (?origen=robot)
+    # no se registran, para no inflar las métricas.
+    if st.session_state.origen != "robot":
+        metricas.registrar("visitas", {"id_sesion": st.session_state.id_sesion,
+                                       "origen": st.session_state.origen})
 
 if "mensajes" not in st.session_state:
     st.session_state.mensajes = [{"rol": "asistente", "contenido": SALUDO, "detalle": None}]
@@ -1064,5 +1067,8 @@ with st.sidebar:
     st.metric("Indicadores en base", n_ind)
     st.metric("Mediciones numéricas", n_med)
     st.metric("Chunks PDF indexados", n_chunks)
+    st.divider()
+    _icono, _texto = metricas.estado()
+    st.caption(f"{_icono} {_texto}")
     st.divider()
     st.caption("Mar del Plata Entre Todos · mardelplataentretodos.org")

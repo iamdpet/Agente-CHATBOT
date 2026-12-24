@@ -1,0 +1,31 @@
+name: Mantener despierto el chatbot
+
+on:
+  schedule:
+    # Cada 6 horas (hora UTC; en Argentina: 0:23, 6:23, 12:23 y 18:23 aprox.)
+    - cron: "23 3,9,15,21 * * *"
+  workflow_dispatch:        # permite ejecutarlo a mano desde la pestaña Actions
+
+jobs:
+  visitar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Instalar navegador
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Visitar el chatbot
+        env:
+          URL_APP: "https://agente-chatbot-qjattlfemyeie42dc7wkfx.streamlit.app/?origen=robot"
+        run: python .github/visitar_chatbot.py
+      - name: Guardar captura si falló
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: captura-error
+          path: pantalla_error.png
