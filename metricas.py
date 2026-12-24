@@ -34,6 +34,7 @@ CARPETA_LOCAL = Path(__file__).parent / "metricas_local"
 
 _lock = threading.Lock()
 _hojas_abiertas = {}
+_ultimo_error = {"msg": ""}       # para el indicador de estado de la barra lateral
 
 
 @st.cache_resource(show_spinner=False)
@@ -44,7 +45,8 @@ def _libro():
         credenciales = dict(st.secrets["gcp_service_account"])
         cliente = gspread.service_account_from_dict(credenciales)
         return cliente.open_by_key(st.secrets["SHEET_ID"])
-    except Exception:
+    except Exception as e:
+        _ultimo_error["msg"] = f"{type(e).__name__}: {e}"[:300]
         return None
 
 
@@ -96,10 +98,44 @@ def _escribir(libro, nombre, valores):
     if libro is not None:
         try:
             _hoja(libro, nombre).append_row(valores, value_input_option="USER_ENTERED")
+            _ultimo_error["msg"] = ""
             return
-        except Exception:
-            pass
+        except Exception as e:
+            _ultimo_error["msg"] = f"{type(e).__name__}: {e}"[:300]
     _guardar_local(nombre, valores)
+
+
+def _pista(err: str) -> str:
+    """Traduce el error técnico a qué hay que revisar."""
+    e = err.lower()
+    if "gspread" in e and "module" in e:
+        return "Falta 'gspread' en requirements.txt (paso 3)."
+    if "gcp_service_account" in e or "sheet_id" in e or "no secrets" in e:
+        return "Los Secrets de Streamlit no tienen los datos de Google (paso 5)."
+    if "has not been used" in e or "disabled" in e:
+        return "Falta habilitar la Google Sheets API (paso 4.2)."
+    if ("spreadsheetnotfound" in e or "permission" in e or "403" in e
+            or "404" in e or "not found" in e):
+        return ("La planilla no está compartida como Editor con el correo de la "
+                "cuenta de servicio, o el SHEET_ID está mal (pasos 4.1 y 4.4).")
+    if "private key" in e or "pem" in e or "invalid_grant" in e or "jwt" in e:
+        return "La clave de Google está mal pegada en los Secrets (paso 5)."
+    return "Revisar los pasos 4 y 5."
+
+
+def estado():
+    """(icono, texto) para mostrar si las métricas se están guardando bien."""
+    libro = _libro()
+    err = _ultimo_error["msg"]
+    if libro is not None and not err:
+        return "✅", "Métricas: conectado a Google Sheets."
+    try:
+        tiene_google = ("gcp_service_account" in st.secrets) or ("SHEET_ID" in st.secrets)
+    except Exception:
+        tiene_google = False
+    if not tiene_google:
+        return "💾", "Métricas: sin Google configurado, se guardan en CSV local (metricas_local)."
+    return "⚠️", f"Métricas: NO se guardan en Google. {_pista(err)}\n\nDetalle: {err}"
 
 
 def id_nuevo() -> str:
